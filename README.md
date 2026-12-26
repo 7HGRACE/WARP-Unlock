@@ -19,7 +19,7 @@
 curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | bash
 ```
 
-脚本会从终端读取菜单选择，支持 `curl | bash`。按 Enter 默认选择双栈，输入无效选项会重新询问；输入 EOF 会明确报错并退出。
+脚本会从终端读取菜单选择，支持 `curl | bash`。先选择分流模式，再选择要分流的服务。按 Enter 默认选择双栈，输入无效选项会重新询问；输入 EOF 会明确报错并退出。
 
 也可以先下载再运行：
 
@@ -43,13 +43,45 @@ curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | S
 | 3 | `ipv6` | 只配置 IPv6 分流，WireGuard 地址仅保留 IPv6 |
 | 4 | `none` | 普通 WireGuard 模式：不添加自定义分流 hook，但仍修改 DNS、启动隧道，并由 wg-quick 自动配置路由 |
 
-`none` **不是仅生成文件的模式**。它保留 wgcf 的双栈配置及 AllowedIPs，可能接管双栈默认出口。`ipv4` 模式也不会禁用系统原有 IPv6、屏蔽 AAAA 记录或强制应用优先 IPv4。
+`none` **不是仅生成文件的模式**。它保留 wgcf 的双栈配置及 AllowedIPs，可能接管双栈默认出口。`ipv4` 模式会屏蔽分流域名的 AAAA 记录，避免客户端经原生 IPv6 绕过 WARP，但不影响其他域名和系统原有 IPv6。`ipv6` 模式不屏蔽 A 记录，经 IPv4 访问的连接仍会直连。
+
+系统禁用了 IPv6 时，`dual` 会自动改用 `ipv4`；`ipv6` 和 `none` 会报错退出。
+
+### 选择分流服务
+
+分流模式（1–3）下可多选，输入编号并用逗号或空格分隔，输入 `a` 表示全部，按 Enter 默认为 Google 和 Netflix：
+
+| 编号 | SERVICES 名称 | 服务 |
+| --- | --- | --- |
+| 1 | `disney` | Disney+ |
+| 2 | `google` | Google / YouTube |
+| 3 | `netflix` | Netflix |
+| 4 | `tiktok` | TikTok |
+| 5 | `chatgpt` | ChatGPT / OpenAI |
+| 6 | `claude` | Claude / Anthropic |
+
+也可以用环境变量指定，不再询问：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | STACK_MODE=ipv4 SERVICES=netflix,chatgpt bash
+```
+
+有终端但未设置 `SERVICES` 时，即使指定了 `STACK_MODE` 也会显示服务菜单；没有终端时使用默认服务。
+
+安装后更换服务，不需要重新安装，也不会重启隧道：
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | bash -s -- services
+```
+
+该命令会备份并重写 SmartDNS 配置。用旧版脚本安装的机器需先完整运行一次新版脚本。
 
 可选环境变量：
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `STACK_MODE` | 交互选择 | `dual` / `ipv4` / `ipv6` / `none` |
+| `SERVICES` | 交互选择；无终端时为 `google,netflix` | 分流服务，逗号分隔，或 `all` |
 | `WG_IF` | `wg` | WireGuard 接口名 |
 | `WGCF_VERSION` | `latest` | wgcf 版本，可固定版本号 |
 | `WARP_ENDPOINT` | wgcf 生成值 | 覆盖隧道端点，例如 `162.159.193.1:2408` |
@@ -63,9 +95,9 @@ curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | S
 3. 策略路由将带标记的流量送入专用路由表，经 WireGuard 发往 WARP。
 4. hook 配置 NAT 和 TCP MSS 调整；系统服务负责开机启动。
 
-默认包含 Netflix、Google/YouTube 的部分域名，以及 `ipinfo.io`、`ip.sb`、`cloudflare.com` 等测试域名。准确列表见 `run.sh` 中的 `write_smartdns_conf`。可编辑 `/etc/smartdns/smartdns.conf` 后执行 `systemctl restart smartdns`；重新运行安装脚本会重写该配置（旧配置会备份）。
+分流域名由所选服务决定，另外始终包含自检用的 `ipinfo.io`、`ip.sb` 和 `cloudflare.com`。准确列表见 `run.sh` 中的 `service_domains`。可编辑 `/etc/smartdns/smartdns.conf` 后执行 `systemctl restart smartdns`；重新运行安装脚本会重写该配置（旧配置会备份）。
 
-默认上游为普通 DNS `1.1.1.1` 和 `8.8.8.8`，使用 Debian SmartDNS 46.1 支持的 `server` 指令，并关闭双栈地址优选以分别处理 A/AAAA。配置不依赖 QUIC/H3 或仅用于 bootstrap 的上游。需要加密 DNS 时可按实际 SmartDNS 版本配置受支持的上游，并重新验证解析。
+默认上游为普通 DNS `1.1.1.1` 和 `8.8.8.8`，使用 Debian SmartDNS 46.1 支持的 `server` 指令，并关闭双栈地址优选以分别处理 A/AAAA。测速也已关闭，`response-mode` 为 `first-ping`：`fastest-response` 会先返回结果再写入 ipset，使首次连接绕过 WARP。配置不依赖 QUIC/H3 或仅用于 bootstrap 的上游。需要加密 DNS 时可按实际 SmartDNS 版本配置受支持的上游，并重新验证解析。
 
 分流实际按 IP 匹配。绕过 SmartDNS 的应用、自带 DoH 的客户端或直接访问 IP 的连接，可能无法触发规则；共享同一 IP 的其他网站也可能被分流。作为网关使用时，还需要自行确保客户端 DNS 路径、转发防火墙及相关网络配置正确。
 
@@ -74,18 +106,20 @@ curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | S
 ## 系统修改
 
 - 安装 WireGuard、wgcf、SmartDNS 及所需工具；分流模式还安装 ipset/iptables。
-- 停用已有 dnsmasq 和 systemd-resolved，重写 `/etc/resolv.conf`，配置本机 DNS 及公共备用 DNS。备用 DNS 不负责填充分流集合。
+- 先下载 wgcf 并生成配置，成功后才修改系统；下载或注册失败不会改动现有 DNS 和隧道。
+- 停用已有 dnsmasq 和 systemd-resolved，重写 `/etc/resolv.conf`，配置本机 DNS 及公共备用 DNS。备用 DNS 不负责填充分流集合。原有 DNS 状态保存在 `/var/lib/warp-unlock/`。
+- 阻止 NetworkManager、dhclient、dhcpcd 重写 `/etc/resolv.conf`（仅在检测到时写入相应配置）。
 - 备份已有 SmartDNS 主配置并重写；写入 `/etc/wireguard/<接口>.conf`，复用已有 wgcf 账号。
-- 分流模式写入 `/etc/wireguard/up`、`/etc/wireguard/down` 以及 `/etc/sysctl.d/99-warp-unlock.conf`，开启对应地址族转发。
+- 分流模式写入 `/etc/wireguard/up`、`/etc/wireguard/down` 以及 `/etc/sysctl.d/99-warp-unlock.conf`，开启对应地址族转发。通过路由通告获得 IPv6 默认路由的网卡会设置 `accept_ra=2`，否则开启转发会删除该路由。
 - 启用并重启 SmartDNS 和 `wg-quick@<接口>`。
 
-已有自定义 DNS、防火墙或策略路由的机器应检查这些配置是否冲突。hook 文件、集合和链名是固定的，不能仅靠修改 `WG_IF` 部署多套互不干扰的实例。重复运行或切换模式也不等同于自动迁移旧规则。
+已有自定义 DNS、防火墙或策略路由的机器应检查这些配置是否冲突。hook 文件、集合和链名是固定的，不能仅靠修改 `WG_IF` 部署多套互不干扰的实例。重复运行、切换模式或更换接口名时，脚本会先停止旧隧道并清理旧的策略路由、标记和 NAT 规则。
 
 ## 检查与排错
 
 安装后的关键自检包括：服务运行及开机启动状态、指定接口是否存在、DNS 的 NOERROR 状态和实际地址、所选地址族的策略规则/默认路由、DNS 地址是否进入 ipset、标记及 NAT 规则、绑定 WARP 接口的 HTTP 出口探测，以及是否发生过 WireGuard 握手。`none` 模式检查双栈 DNS 和隧道出口，不要求自定义分流规则。
 
-任一关键检查失败，脚本会汇总错误、返回非零退出码，并且不输出 `Done`。例如 `dig` 即使退出码为 0，也可能返回 SERVFAIL；自检会检查响应内容。HTTP 探测启用错误状态检测及总超时。检查失败不会自动回滚已安装配置，不能把非零退出码视作“系统未发生修改”。这些检查不代表已验证网关转发或流媒体解锁。
+任一关键检查失败，脚本会汇总错误、返回非零退出码，并且不输出 `Done`。例如 `dig` 即使退出码为 0，也可能返回 SERVFAIL；自检会检查响应内容。HTTP 探测启用错误状态检测及总超时。首次安装时，如果服务无法启动，脚本会停用 SmartDNS 和隧道，并还原原有 DNS。自检失败则不会自动回滚，不能把非零退出码视作“系统未发生修改”。这些检查不代表已验证网关转发或流媒体解锁。
 
 默认接口名为 `wg`；自定义接口时相应替换：
 
@@ -126,15 +160,14 @@ ip6tables -t mangle -vnL fwmark6
 systemctl disable --now wg-quick@wg
 ```
 
-这不是完整卸载。DNS、转发设置、安装的软件及账号文件仍会保留。恢复时应按安装前实际配置还原 DNS 服务和 `/etc/resolv.conf`，再停用 SmartDNS；同时检查转发设置及遗留路由。不要在仍使用 `127.0.0.1` 解析时直接关闭 SmartDNS。脚本目前没有完整卸载或自动回滚功能。
+这不是完整卸载。DNS、转发设置、安装的软件及账号文件仍会保留。恢复时参考 `/var/lib/warp-unlock/` 中保存的原 `resolv.conf` 及服务状态还原 DNS，再停用 SmartDNS；并删除带有 `WARP-Unlock` 标记的 `/etc/NetworkManager/conf.d/90-warp-unlock-dns.conf`、`/etc/dhcp/dhclient-enter-hooks.d/warp-unlock` 和 `/etc/dhcpcd.enter-hook` 中的对应行；同时检查转发设置及遗留路由。不要在仍使用 `127.0.0.1` 解析时直接关闭 SmartDNS。脚本目前没有完整卸载功能。
 
 ## 其他文件
 
 | 文件 | 用途 |
 | --- | --- |
-| `run-boringtun.sh` | 旧版用户态 WireGuard 安装流程，仍依赖旧上游资源和固定版本，未同步主脚本功能 |
-| `dnsmasq/`、`scripts/` | 旧版 dnsmasq 配置和分流 hook，主脚本会自行生成 SmartDNS 配置及 hook |
-| `switch.sh` | 独立 Netflix 检测/重连脚本，需手动配置地区和 Telegram 信息；重连不保证更换 IP 或地区 |
+| `dnsmasq/`、`scripts/` | 旧版 dnsmasq 配置和分流 hook，仅供参考，主脚本会自行生成 SmartDNS 配置及 hook |
+| `switch.sh` | 独立 Netflix 检测/重连脚本，用环境变量 `REGION`、`TELEGRAM_TOKEN`、`TELEGRAM_CHAT_ID` 等配置，连续失败时逐渐延长重试间隔；重连不保证更换 IP 或地区 |
 | `registeer/warp-register.py` | 独立 WARP 注册及 WireGuard 配置生成工具 |
 | `nft-routingid.sh` | 独立 RoutingID 数据包改写工具 |
 
@@ -146,7 +179,7 @@ systemctl disable --now wg-quick@wg
 python3 -m unittest discover -s tests -v
 ```
 
-测试提取脚本函数，通过伪终端检查菜单，在临时目录检查四种模式、单栈逗号/多行地址、Endpoint 覆盖及配置权限，并模拟 DNS SERVFAIL、空响应、缺失路由/标记/ipset、无握手和所有关键命令失败。不会运行安装器或更改系统网络。
+测试提取脚本函数，通过伪终端检查菜单，在临时目录检查四种模式、单栈逗号/多行地址、Endpoint 覆盖及配置权限，并模拟 DNS SERVFAIL、空响应、缺失路由/标记/ipset、无握手和所有关键命令失败。不会运行安装器或更改系统网络。以 root 运行且工具齐全时，还会在临时网络命名空间里用真实 ipset、iptables 和 SmartDNS 验证分流、隧道重启和规则清理；条件不足时跳过。GitHub Actions 在 Debian 13 容器中自动运行全部测试。
 
 可选的真实 SmartDNS 测试会启动独立前台进程，把生成配置的监听端口、日志及默认上游重定向到临时文件和本机高端口，使用本机 UDP 上游返回 A/AAAA。它无需外网、WireGuard 或 root；未找到 SmartDNS 时明确跳过，不算验证通过。可指定 Debian 13 官方 46.1 的已安装或解包后的二进制：
 
