@@ -295,6 +295,37 @@ false
                 self.assertIn("start systemd-resolved", calls)
                 self.assertIn("disable --now smartdns", calls)
 
+    def test_failure_restores_existing_smartdns(self):
+        for existing in (True, False):
+            with self.subTest(existing=existing), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                (path / "resolv.conf").write_text("nameserver 127.0.0.1\n")
+                (path / "smartdns.conf").write_text("original\n")
+                result = bash(self.DNS_PATHS + f'''
+EXISTING={int(existing)}
+SMARTDNS_CONF="$PWD/smartdns.conf"
+mkdir() {{ [ "$2" = /etc/smartdns ] || command mkdir "$@"; }}
+touch() {{ :; }}
+chmod() {{ :; }}
+systemctl() {{
+  echo "$*" >> calls
+  case "$1 ${{3:-}}" in "is-enabled smartdns"|"is-active smartdns") [ "$EXISTING" = 1 ] ;; is-*) return 1 ;; esac
+}}
+smartdns() {{ :; }}
+trap 'on_exit $?' EXIT
+install_smartdns
+write_smartdns_conf
+switch_system_dns
+false
+''', directory)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertEqual((path / "resolv.conf").read_text(), "nameserver 127.0.0.1\n")
+                self.assertEqual((path / "smartdns.conf").read_text(), "original\n")
+                calls = (path / "calls").read_text().splitlines()
+                stopped = calls.index("disable --now smartdns")
+                self.assertEqual("enable smartdns" in calls[stopped:], existing)
+                self.assertEqual("start smartdns" in calls[stopped:], existing)
+
     def test_rerun_keeps_original_dns_backup(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory)

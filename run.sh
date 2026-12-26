@@ -51,6 +51,10 @@ NM_DNS_CONF="/etc/NetworkManager/conf.d/90-warp-unlock-dns.conf"
 DHCLIENT_HOOK="/etc/dhcp/dhclient-enter-hooks.d/warp-unlock"
 DHCPCD_HOOK="/etc/dhcpcd.enter-hook"
 DNS_ROLLBACK=0
+# State of a SmartDNS that was in use before this run, and its saved config.
+SMARTDNS_WAS_ENABLED=0
+SMARTDNS_WAS_ACTIVE=0
+SMARTDNS_BACKUP=""
 RA_INTERFACES=()
 # Always routed, whatever services are selected, and has both A and AAAA records.
 CHECK_DOMAIN="cloudflare.com"
@@ -326,6 +330,9 @@ apt_install_base() {
 
 install_smartdns() {
   if command -v smartdns >/dev/null 2>&1; then
+    # Record this now: a package installed below is enabled by default.
+    if systemctl is-enabled --quiet smartdns 2>/dev/null; then SMARTDNS_WAS_ENABLED=1; fi
+    if systemctl is-active --quiet smartdns 2>/dev/null; then SMARTDNS_WAS_ACTIVE=1; fi
     log "SmartDNS already installed: $(smartdns -v 2>&1 | head -n 1 || true)"
     return 0
   fi
@@ -415,6 +422,8 @@ backup_dns_state() {
     if systemctl is-enabled --quiet "$service" 2>/dev/null; then echo "$service" >> "${STATE_DIR}/enabled"; fi
     if systemctl is-active --quiet "$service" 2>/dev/null; then echo "$service" >> "${STATE_DIR}/active"; fi
   done
+  if [ "${SMARTDNS_WAS_ENABLED}" = 1 ]; then echo smartdns >> "${STATE_DIR}/enabled"; fi
+  if [ "${SMARTDNS_WAS_ACTIVE}" = 1 ]; then echo smartdns >> "${STATE_DIR}/active"; fi
 }
 
 # DHCP clients rewrite resolv.conf on renewal, which would bypass SmartDNS.
@@ -468,7 +477,9 @@ restore_system_dns() {
   local service
   warn "Restoring the previous DNS configuration..."
   systemctl disable --now "wg-quick@${WG_IF}" >/dev/null 2>&1 || true
+  # A SmartDNS that was already in use is started again below.
   systemctl disable --now smartdns >/dev/null 2>&1 || true
+  if [ -n "${SMARTDNS_BACKUP}" ]; then cp -a "${SMARTDNS_BACKUP}" "${SMARTDNS_CONF}"; fi
   unprotect_resolv_conf
   if [ -e "${STATE_DIR}/resolv.conf" ] || [ -L "${STATE_DIR}/resolv.conf" ]; then
     rm -f "${RESOLV_CONF}"
@@ -478,6 +489,8 @@ restore_system_dns() {
     systemctl enable "$service" >/dev/null 2>&1 || true
   done < <(cat "${STATE_DIR}/enabled" 2>/dev/null)
   while IFS= read -r service; do
+    # Clear the start limit, which repeated restarts may have reached.
+    systemctl reset-failed "$service" >/dev/null 2>&1 || true
     systemctl start "$service" >/dev/null 2>&1 || true
   done < <(cat "${STATE_DIR}/active" 2>/dev/null)
 }
@@ -783,7 +796,8 @@ write_smartdns_conf() {
   mkdir -p /etc/smartdns /var/log
 
   if [ -f "${SMARTDNS_CONF}" ]; then
-    cp -a "${SMARTDNS_CONF}" "${SMARTDNS_CONF}.backup.$(date +%Y%m%d_%H%M%S)"
+    SMARTDNS_BACKUP="${SMARTDNS_CONF}.backup.$(date +%Y%m%d_%H%M%S)"
+    cp -a "${SMARTDNS_CONF}" "${SMARTDNS_BACKUP}"
   fi
 
   cat > "${SMARTDNS_CONF}" <<'EOF'
