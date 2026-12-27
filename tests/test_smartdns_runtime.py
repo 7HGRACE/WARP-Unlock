@@ -60,7 +60,7 @@ class SmartDNSRuntimeTests(unittest.TestCase):
             with tempfile.TemporaryDirectory() as directory:
                 path = Path(directory)
                 result = bash('''STACK_MODE=none
-SMARTDNS_CONF="$PWD/smartdns.conf"
+SMARTDNS_CONF="$PWD/smartdns.conf" SMARTDNS_RULES="$PWD/rules.conf"
 mkdir() { :; }
 touch() { :; }
 chmod() { :; }

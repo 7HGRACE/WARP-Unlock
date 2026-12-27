@@ -1,0 +1,28 @@
+name: Tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    container:
+      image: debian:13
+      # The routing test creates its own network namespace.
+      options: --privileged
+    steps:
+      - name: Install tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            ca-certificates git python3 shellcheck smartdns iproute2 ipset iptables dnsutils procps
+      - uses: actions/checkout@v4
+      - name: ShellCheck
+        run: shellcheck -S warning run.sh switch.sh nft-routingid.sh
+      - name: Unit and runtime tests
+        run: python3 -m unittest discover -s tests -v

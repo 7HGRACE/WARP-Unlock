@@ -1,60 +1,99 @@
-#!/bin/bash
+#!/usr/bin/env bash
+# Reconnect WARP until Netflix is available, then keep watching.
+#
+# All settings are environment variables:
+#   WG_IF=wg REGION=sg ./switch.sh
+#   TELEGRAM_TOKEN=... TELEGRAM_CHAT_ID=... NODE_NAME=vps1 ./switch.sh
+#
+# Reconnecting does not guarantee a different IP address or region.
+set -uo pipefail
 
-source /etc/profile
+WG_IF="${WG_IF:-wg}"
+# Two-letter country code, for example us or sg. Empty accepts any region.
+REGION="${REGION:-}"
+NODE_NAME="${NODE_NAME:-$(uname -n)}"
+TELEGRAM_TOKEN="${TELEGRAM_TOKEN:-}"
+TELEGRAM_CHAT_ID="${TELEGRAM_CHAT_ID:-}"
+CHECK_INTERVAL="${CHECK_INTERVAL:-120}"
+# The wait after a reconnect doubles from RETRY_MIN up to RETRY_MAX seconds.
+RETRY_MIN="${RETRY_MIN:-10}"
+RETRY_MAX="${RETRY_MAX:-600}"
 
-# Variation
-Interface=wg
-Region=
-Hostname=
-Telegram_Token=
-Telegram_ChatID=
-Count=0
-URL_Message="https://api.telegram.org/bot$Telegram_Token/sendMessage"
-UA_Browser="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/80.0.3987.87 Safari/537.36"
+USER_AGENT="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36"
 
-function Start {
-    echo -e " [Intro] One-Click Automatically Change IP Script for Cloudflare-WARP"
-    echo -e " [Intro] Test System:Ubuntu 20"
-    echo -e " [Intro] OpenSource-Project:https://github.com/acacia233/Project-WARP-Unlock"
-    echo -e " [Intro] Telegram Channel:https://t.me/cutenicobest"
-    echo -e " [Intro] Version:2022-01-13-1"
-    Test_Netflix_Access
+log() {
+  echo "[$(date '+%F %T')] $*"
 }
 
-function Test_Netflix_Access {
-    local result1="$(curl --interface $Interface --user-agent "${UA_Browser}" -fsL --write-out %{http_code} --output /dev/null --max-time 5 "https://www.netflix.com/title/81215567" 2>&1)"
-    local result2="$(curl --interface $Interface --user-agent "${UA_Browser}" -fs --max-time 10 --write-out %{redirect_url} --output /dev/null "https://www.netflix.com/title/80018499" | cut -d '/' -f4 | cut -d '-' -f1 2>&1)"
-    if [[ "$result1" == "200" ]] && [[ "$result2" == "$Region" ]]; then
-        Judge
-    else
-        ChangeIP
+# Print the country code taken from the redirect of a title page.
+# Netflix does not redirect in the United States.
+region_from_redirect() {
+  local path="${1#*://*/}" code
+  [ -n "$1" ] || { echo us; return; }
+  code="${path%%/*}"
+  code="${code%%-*}"
+  echo "${code,,}"
+}
+
+netflix_available() {
+  local status redirect region
+  status="$(curl --interface "$WG_IF" --user-agent "$USER_AGENT" -sL --max-time 10 \
+    -o /dev/null -w '%{http_code}' "https://www.netflix.com/title/81215567")"
+  if [ "$status" != 200 ]; then
+    log "Netflix check failed: HTTP ${status}"
+    return 1
+  fi
+  [ -n "$REGION" ] || return 0
+
+  if ! redirect="$(curl --interface "$WG_IF" --user-agent "$USER_AGENT" -s --max-time 10 \
+    -o /dev/null -w '%{redirect_url}' "https://www.netflix.com/title/80018499")"; then
+    log "Netflix region check failed."
+    return 1
+  fi
+  region="$(region_from_redirect "$redirect")"
+  if [ "$region" != "${REGION,,}" ]; then
+    log "Netflix region is ${region}, wanted ${REGION,,}"
+    return 1
+  fi
+}
+
+reconnect() {
+  systemctl restart "wg-quick@${WG_IF}" || log "Could not restart wg-quick@${WG_IF}"
+}
+
+notify() {
+  log "$1"
+  if [ -z "$TELEGRAM_TOKEN" ] || [ -z "$TELEGRAM_CHAT_ID" ]; then
+    return 0
+  fi
+  # The URL holds the bot token: pass it on stdin to keep it out of "ps".
+  curl -fsS --max-time 10 -o /dev/null -K - \
+    --data-urlencode "chat_id=${TELEGRAM_CHAT_ID}" --data-urlencode "text=$1" \
+    <<< "url = \"https://api.telegram.org/bot${TELEGRAM_TOKEN}/sendMessage\"" ||
+    log "Telegram notification failed."
+}
+
+main() {
+  local changes=0 delay="$RETRY_MIN"
+  while true; do
+    if netflix_available; then
+      if [ "$changes" -gt 0 ]; then
+        notify "WARP on ${NODE_NAME}: Netflix is available again after ${changes} reconnect(s)."
+      fi
+      changes=0
+      delay="$RETRY_MIN"
+      sleep "$CHECK_INTERVAL"
+      continue
     fi
+    changes=$((changes + 1))
+    log "Reconnecting WARP (${changes}), next check in ${delay}s"
+    reconnect
+    sleep "$delay"
+    delay=$((delay * 2))
+    if [ "$delay" -gt "$RETRY_MAX" ]; then delay="$RETRY_MAX"; fi
+  done
 }
 
-function ChangeIP {
-    wg-quick down $Interface >/dev/null 2>&1
-    sleep 2
-    wg-quick up $Interface >/dev/null 2>&1
-    let Count++
-    Test_Netflix_Access
-}
-
-function Judge {
-    if [[ $Count == 0 ]];then
-        sleep 120
-        echo -e " [Info] Still Working,Skipped..."
-        Test_Netflix_Access
-    else
-        PushNotification
-        Test_Netflix_Access
-    fi
-}
-
-function PushNotification {
-    local Message="New WARP IP for Netflix%0ANode:$Hostname%0AChange Times:$Count"
-    echo -e " [Info] Change Times:$Count"
-    curl -s -X POST $URL_Message -d chat_id=$Telegram_ChatID -d text="$Message" >/dev/null
-    Count=0
-}
-
-Start
+if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+  main
+fi
