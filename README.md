@@ -9,7 +9,8 @@
 - 使用 apt 和 systemd 的 Debian/Ubuntu 系统；主脚本采用数字路由表 ID，以兼容 Debian 12/13 的配置方式。
 - root 权限、amd64 或 arm64 架构，以及可用的内核 WireGuard 支持。
 - 能访问软件源、GitHub、WARP 注册接口和隧道端点。
-- 本地测试覆盖菜单、配置生成及故障模拟；真实 WARP 握手、分流和流媒体解锁仍需在允许创建网络接口的环境中验证。
+
+已在真实 VPS 上验证：Debian 13 amd64、双栈模式、已有 SmartDNS 配置（自动添加），WARP 的 IPv4/IPv6 出口、指定域名分流和其他域名直连均正常。Ubuntu、arm64、自带公网 IPv6 的机器以及流媒体解锁尚未实测。
 
 ## 安装
 
@@ -19,7 +20,13 @@
 curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | bash
 ```
 
-脚本会从终端读取菜单选择，支持 `curl | bash`。先选择分流模式，再选择要分流的服务。按 Enter 默认选择双栈，输入无效选项会重新询问；输入 EOF 会明确报错并退出。
+脚本会从终端读取菜单选择，支持 `curl | bash`。依次询问：
+
+1. 分流模式，按 Enter 默认为双栈。
+2. 要分流的服务，可多选，按 Enter 默认为 Google 和 Netflix。
+3. 如何处理已有的 SmartDNS 配置，仅在检测到你自己的配置时询问，按 Enter 默认为自动添加。
+
+输入无效选项会重新询问；输入 EOF 会明确报错并退出。下载、注册成功之前不会改动系统的网络和 DNS。
 
 也可以先下载再运行：
 
@@ -28,7 +35,7 @@ curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh -o 
 bash warp-unlock.sh
 ```
 
-没有交互终端（例如自动化任务、未分配 TTY 的远程命令）时必须显式指定模式：
+没有交互终端（例如自动化任务、未分配 TTY 的远程命令）时必须显式指定模式；如果已有自己的 SmartDNS 配置，还要指定 `SMARTDNS_MODE`：
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | STACK_MODE=ipv4 bash
@@ -36,12 +43,14 @@ curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | S
 
 **环境变量必须传给管道右侧的 `bash`**。写成 `STACK_MODE=ipv4 curl ... | bash` 只会将变量传给 curl。
 
+### 分流模式
+
 | 选项 | STACK_MODE | 行为 |
 | --- | --- | --- |
 | 1 | `dual` | IPv4 和 IPv6 指定网站分流；另添加高 metric IPv6 默认路由，见下文 |
 | 2 | `ipv4` | 只配置 IPv4 分流，WireGuard 地址仅保留 IPv4 |
 | 3 | `ipv6` | 只配置 IPv6 分流，WireGuard 地址仅保留 IPv6 |
-| 4 | `none` | 普通 WireGuard 模式：不添加自定义分流 hook，但仍修改 DNS、启动隧道，并由 wg-quick 自动配置路由 |
+| 4 | `none` | 普通 WireGuard 模式：不添加自定义分流 hook，但仍启动隧道，由 wg-quick 自动配置路由；没有自己的 SmartDNS 配置时也会改用 SmartDNS |
 
 `none` **不是仅生成文件的模式**。它保留 wgcf 的双栈配置及 AllowedIPs，可能接管双栈默认出口。`ipv4` 模式会屏蔽分流域名的 AAAA 记录，避免客户端经原生 IPv6 绕过 WARP，但不影响其他域名和系统原有 IPv6。`ipv6` 模式不屏蔽 A 记录，经 IPv4 访问的连接仍会直连。
 
@@ -89,7 +98,9 @@ curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | b
 
 规则文件会把 `response-mode` 设为 `first-ping`，把 `cache-persist` 设为 `no`，双栈模式还会关闭 `dualstack-ip-selection`。这些设置对整个 SmartDNS 生效，会覆盖主配置中的同名设置，否则分流可能失效。
 
-可选环境变量：
+### 环境变量
+
+以下变量均为可选：
 
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
@@ -113,9 +124,13 @@ curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | b
 
 默认上游为普通 DNS `1.1.1.1` 和 `8.8.8.8`，使用 Debian SmartDNS 46.1 支持的 `server` 指令，并关闭双栈地址优选以分别处理 A/AAAA。测速也已关闭，`response-mode` 为 `first-ping`：`fastest-response` 会先返回结果再写入 ipset，使首次连接绕过 WARP。配置不依赖 QUIC/H3 或仅用于 bootstrap 的上游。需要加密 DNS 时可按实际 SmartDNS 版本配置受支持的上游，并重新验证解析。
 
-分流实际按 IP 匹配。绕过 SmartDNS 的应用、自带 DoH 的客户端或直接访问 IP 的连接，可能无法触发规则；共享同一 IP 的其他网站也可能被分流。作为网关使用时，还需要自行确保客户端 DNS 路径、转发防火墙及相关网络配置正确。
+分流实际按 IP 匹配。绕过 SmartDNS 的应用、自带 DoH 的客户端或直接访问 IP 的连接，可能无法触发规则；共享同一 IP 的其他网站也可能被分流。
 
-**IPv6 默认路由：** `dual` 和 `ipv6` 模式还会向主路由表添加 `default dev wg metric 4096`，用于绑定接口的 IPv6 连通性测试。如果没有更优的 IPv6 默认路由，未列入分流规则的 IPv6 流量也可能使用 WARP。因此这两个模式并非严格的“仅指定域名走 WARP”。
+**Docker 容器：** 默认 bridge 网络的容器不会使用宿主机的 `127.0.0.1` 解析，而是直接使用备用 DNS，因此不会触发分流。使用 host 网络的容器会沿用宿主机的 DNS，安装后需重启容器才能生效。
+
+作为网关使用时，还需要自行确保客户端 DNS 路径、转发防火墙及相关网络配置正确。
+
+**IPv6 默认路由：** `dual` 和 `ipv6` 模式还会向主路由表添加 `default dev wg metric 4096`，用于绑定接口的 IPv6 连通性测试。如果没有更优的 IPv6 默认路由，未列入分流规则的 IPv6 流量也可能使用 WARP。因此这两个模式并非严格的“仅指定域名走 WARP”。VPS 没有公网 IPv6 时，所有 IPv6 流量都会走 WARP；不希望这样时请选择 `ipv4` 模式。
 
 ## 系统修改
 
@@ -131,9 +146,23 @@ curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | b
 
 ## 检查与排错
 
-安装后的关键自检包括：服务运行及开机启动状态、指定接口是否存在、DNS 的 NOERROR 状态和实际地址、所选地址族的策略规则/默认路由、DNS 地址是否进入 ipset、标记及 NAT 规则、绑定 WARP 接口的 HTTP 出口探测，以及是否发生过 WireGuard 握手。`none` 模式检查双栈 DNS 和隧道出口，不要求自定义分流规则。
+安装后的关键自检包括：服务运行及开机启动状态、指定接口是否存在、DNS 的 NOERROR 状态和实际地址、所选地址族的策略规则/默认路由、DNS 地址是否进入 ipset、标记及 NAT 规则、绑定 WARP 接口的 HTTP 出口探测，以及是否发生过 WireGuard 握手。`none` 模式检查双栈 DNS 和隧道出口，不要求自定义分流规则。选择手动处理 SmartDNS 时，跳过所有 DNS 相关检查。
 
 任一关键检查失败，脚本会汇总错误、返回非零退出码，并且不输出 `Done`。例如 `dig` 即使退出码为 0，也可能返回 SERVFAIL；自检会检查响应内容。HTTP 探测启用错误状态检测及总超时。首次安装时，如果服务无法启动，脚本会停用隧道，并还原原有 DNS 配置和服务（包括原本在用的 SmartDNS）。自检失败则不会自动回滚，不能把非零退出码视作“系统未发生修改”。这些检查不代表已验证网关转发或流媒体解锁。
+
+脚本中途停止时，会显示停在哪条命令、退出码，以及系统是否已被改动。
+
+### 验证分流
+
+```bash
+curl -4 --interface wg https://www.cloudflare.com/cdn-cgi/trace   # 应包含 warp=on
+curl -4 https://ip.sb                                             # 分流域名，应为 WARP 的 IP
+curl -4 https://api.ipify.org                                     # 其他域名，应为 VPS 自己的 IP
+```
+
+WARP 的出口 IP 可能会变化，属于正常现象。
+
+### 排错命令
 
 默认接口名为 `wg`；自定义接口时相应替换：
 
@@ -164,6 +193,8 @@ ip -6 route show default
 ip6tables -t mangle -vnL fwmark6
 ```
 
+安装时出现的 `sysctl: setting key ... Invalid argument`，如果对应的键不是 `forwarding` 或 `accept_ra`，则来自系统原有的 sysctl 配置，可以忽略。
+
 旧版本出现“显示菜单后直接退出”，是因为 `read` 从 `curl | bash` 的标准输入读取，遇到 EOF 后被 `set -e` 终止。请使用本仓库最新脚本；非交互环境使用前述 `STACK_MODE=... bash` 命令。
 
 ## 停用与恢复
@@ -185,7 +216,11 @@ systemctl disable --now wg-quick@wg
 | `registeer/warp-register.py` | 独立 WARP 注册及 WireGuard 配置生成工具 |
 | `nft-routingid.sh` | 独立 RoutingID 数据包改写工具 |
 
-以上独立工具不会由当前主脚本自动启用。
+以上独立工具不会由当前主脚本自动启用。`switch.sh` 用法示例：
+
+```bash
+WG_IF=wg REGION=sg bash switch.sh
+```
 
 ## 本地回归测试
 
