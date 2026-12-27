@@ -423,6 +423,36 @@ switch_system_dns; [ "$DNS_ROLLBACK" = 0 ]
                 self.assertIn(message, result.stderr)
                 self.assertEqual((Path(directory) / "wgcf").read_text(), "old")
 
+    def test_early_stop_is_explained(self):
+        steps = ['require_root', 'select_stack_mode', 'check_ipv6_support', 'select_services', 'select_smartdns_mode', 'detect_arch', 'install_smartdns']
+        base = '\n'.join(f'{name}() {{ :; }}' for name in steps) + '\nwant_hooks() { return 0; }\nmkdir() { :; }\n'
+        for apt, status, reason in (
+            ('[[ "$*" != *ipset* ]]', 1, "apt-get install -y ipset iptables"),
+            ('[[ "$*" != *ipset* ]] || kill -INT $$', 130, "interrupted by Ctrl+C"),
+            ('[[ "$*" != *ipset* ]] || kill -HUP $$', 129, "terminal closed"),
+        ):
+            with self.subTest(reason=reason):
+                # Newer bash reports the innermost command, so run apt-get as a real program.
+                with tempfile.TemporaryDirectory() as directory:
+                    tool = Path(directory) / "apt-get"
+                    tool.write_text("#!/bin/bash\n" + apt.replace("$$", "$PPID") + "\n")
+                    tool.chmod(0o755)
+                    result = bash(base + 'PATH="$PWD:$PATH"\nmain', directory)
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertIn(reason, result.stderr)
+                self.assertIn("were not changed", result.stderr)
+
+    def test_apt_cannot_read_the_piped_script(self):
+        with tempfile.TemporaryDirectory() as directory:
+            tool = Path(directory) / "apt-get"
+            tool.write_text("#!/bin/bash\ncat >> stolen\n")
+            tool.chmod(0o755)
+            script = FUNCTIONS + '\nPATH="$PWD:$PATH"\nmkdir() { :; }\napt_install_base\necho AFTER\n'
+            result = subprocess.run(["bash"], input=script, cwd=directory, text=True, capture_output=True,
+                                    timeout=10, env={**os.environ, "STACK_MODE": "dual"})
+            self.assertIn("AFTER", result.stdout)
+            self.assertEqual((Path(directory) / "stolen").read_text(), "")
+
     def test_failed_download_changes_no_configuration(self):
         steps = ['remove_previous_setup', 'install_warp_profile', 'configure_sysctl', 'write_smartdns_conf',
                  'write_wireguard_hooks', 'switch_system_dns', 'enable_services', 'restore_system_dns']

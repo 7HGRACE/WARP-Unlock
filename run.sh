@@ -57,6 +57,10 @@ NM_DNS_CONF="/etc/NetworkManager/conf.d/90-warp-unlock-dns.conf"
 DHCLIENT_HOOK="/etc/dhcp/dhclient-enter-hooks.d/warp-unlock"
 DHCPCD_HOOK="/etc/dhcpcd.enter-hook"
 DNS_ROLLBACK=0
+# For the message shown when the script stops early.
+SYSTEM_CHANGED=0
+INSTALL_FINISHED=0
+FAILED_COMMAND=""
 # State of a SmartDNS that was in use before this run, and its saved config.
 SMARTDNS_WAS_ENABLED=0
 SMARTDNS_WAS_ACTIVE=0
@@ -388,8 +392,9 @@ apt_install_base() {
 
   export DEBIAN_FRONTEND=noninteractive
 
-  apt-get update
-  apt-get install -y \
+  # With curl | bash, stdin is this script: keep apt and dpkg from reading it.
+  apt-get update </dev/null
+  apt-get install -y </dev/null \
     ca-certificates \
     curl \
     wget \
@@ -406,7 +411,7 @@ apt_install_base() {
     grep
 
   if want_hooks; then
-    apt-get install -y ipset iptables
+    apt-get install -y ipset iptables </dev/null
   fi
 
   mkdir -p "${WG_DIR}"
@@ -423,7 +428,7 @@ install_smartdns() {
 
   log "Trying to install SmartDNS from apt..."
 
-  if apt-get install -y smartdns >/dev/null 2>&1; then
+  if apt-get install -y smartdns </dev/null >/dev/null 2>&1; then
     log "SmartDNS installed from apt."
     return 0
   fi
@@ -459,7 +464,7 @@ install_smartdns() {
   curl -fL "${url}" -o "${file}"
 
   if echo "${url}" | grep -q '\.deb$'; then
-    dpkg -i "${file}" || apt-get -f install -y
+    dpkg -i "${file}" </dev/null || apt-get -f install -y </dev/null
   elif echo "${url}" | grep -q '\.tar\.gz$'; then
     tar -zxf "${file}" -C "${tmp}"
     local install_script
@@ -579,16 +584,34 @@ restore_system_dns() {
   done < <(cat "${STATE_DIR}/active" 2>/dev/null)
 }
 
-# EXIT trap: never leave the machine with DNS half switched.
+# EXIT trap: always say why the script stopped, and never leave DNS half switched.
 on_exit() {
-  local status="$1"
-  trap - EXIT
-  if [ "$status" -ne 0 ] && [ "${DNS_ROLLBACK}" = 1 ]; then
-    DNS_ROLLBACK=0
-    err "Installation failed."
-    restore_system_dns || true
+  local status="$1" reason
+  trap - EXIT ERR INT TERM HUP
+  if [ "$status" -ne 0 ] && [ "${INSTALL_FINISHED}" = 0 ]; then
+    case "$status" in
+      129) reason="terminal closed" ;;
+      130) reason="interrupted by Ctrl+C" ;;
+      143) reason="terminated" ;;
+      *) reason="exit code ${status}${FAILED_COMMAND:+, at: ${FAILED_COMMAND}}" ;;
+    esac
+    err "Installation stopped before it was complete (${reason})."
+    if [ "${DNS_ROLLBACK}" = 1 ]; then
+      DNS_ROLLBACK=0
+      restore_system_dns || true
+    elif [ "${SYSTEM_CHANGED}" = 0 ]; then
+      err "DNS and network settings were not changed. It is safe to run the script again."
+    fi
   fi
   exit "$status"
+}
+
+install_traps() {
+  trap 'on_exit $?' EXIT
+  trap 'FAILED_COMMAND="${BASH_COMMAND%%$'"'\\n'"'*}"' ERR
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
+  trap 'exit 129' HUP
 }
 
 install_wgcf() {
@@ -1387,6 +1410,7 @@ change_services() {
 }
 
 main() {
+  install_traps
   require_root
   select_stack_mode
   check_ipv6_support
@@ -1399,7 +1423,7 @@ main() {
   install_wgcf
   generate_warp_profile
 
-  trap 'on_exit $?' EXIT
+  SYSTEM_CHANGED=1
   remove_previous_setup
   install_warp_profile
   configure_sysctl
@@ -1408,6 +1432,7 @@ main() {
   if [ "${SMARTDNS_PLAN}" != manual ]; then switch_system_dns; fi
   enable_services
   DNS_ROLLBACK=0
+  INSTALL_FINISHED=1
 
   if ! run_checks; then
     err "Configuration was installed, but verification failed. Inspect services and network rules before use."
