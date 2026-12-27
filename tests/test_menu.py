@@ -132,6 +132,22 @@ class MenuTests(unittest.TestCase):
                 self.assertEqual(code, 0, output)
                 self.assertIn(f"RESULT={expected}\r\n", output)
 
+    def test_existing_smartdns_menu(self):
+        with tempfile.TemporaryDirectory() as directory:
+            config = Path(directory) / "smartdns.conf"
+            config.write_text("server 9.9.9.9\n")
+            menu = SERVICES_MENU.replace('printf "RESULT', f'SMARTDNS_CONF={shlex.quote(str(config))}\nselect_smartdns_mode\nprintf "PLAN=%s\\n" "$SMARTDNS_PLAN"\nprintf "RESULT')
+            for answer, plan in ((b"\n", "append"), (b"1\n", "append"), (b"x\n2\n", "manual")):
+                with self.subTest(answer=answer):
+                    code, output = self.terminal(b"2\n\n" + answer, menu=menu)
+                    self.assertEqual(code, 0, output)
+                    self.assertIn("检测到已有 SmartDNS 配置", output)
+                    self.assertIn(f"PLAN={plan}\r\n", output)
+            # Without a terminal the user must decide explicitly.
+            result = self.noninteractive("ipv4", menu)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("SMARTDNS_MODE=append", result.stderr)
+
     def test_plain_mode_skips_services_menu(self):
         code, output = self.terminal(b"4\n", menu=SERVICES_MENU)
         self.assertEqual(code, 0, output)

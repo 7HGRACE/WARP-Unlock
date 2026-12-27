@@ -133,7 +133,7 @@ install_warp_profile
         for mode in ("dual", "ipv4", "ipv6", "none"):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
                 result = bash(f'''STACK_MODE={mode}
-SMARTDNS_CONF="$PWD/smartdns.conf"
+SMARTDNS_CONF="$PWD/smartdns.conf" SMARTDNS_RULES="$PWD/rules.conf"
 # Avoid all fixed system paths used by the writer.
 mkdir() {{ :; }}
 touch() {{ :; }}
@@ -142,6 +142,8 @@ write_smartdns_conf
 ''', directory)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 config = (Path(directory) / "smartdns.conf").read_text()
+                self.assertIn(f"conf-file {directory}/rules.conf\n", config)
+                config += (Path(directory) / "rules.conf").read_text()
                 servers = [line.split() for line in config.splitlines() if line.startswith("server ")]
                 self.assertEqual(servers, [["server", "1.1.1.1"], ["server", "8.8.8.8"]])
                 self.assertNotIn('server-quic', config)
@@ -149,8 +151,9 @@ write_smartdns_conf
                 self.assertNotIn('-bootstrap-dns', config)
                 self.assertNotIn('-fallback', config)
                 self.assertIn('dualstack-ip-selection no', config)
-                self.assertIn('response-mode first-ping\nspeed-check-mode none\n', config)
-                self.assertIn('cache-persist no', config)
+                self.assertIn('speed-check-mode none\n', config)
+                self.assertEqual('response-mode first-ping\n' in config, mode != "none")
+                self.assertEqual('cache-persist no\n' in config, mode != "none")
                 self.assertEqual('ipset /youtube.com/' in config, mode != "none")
 
     def checks(self, mode="dual", failure="", main=False, all_fail=False):
@@ -158,7 +161,7 @@ write_smartdns_conf
         if all_fail:
             code += '\n' + '\n'.join(f'{name}() {{ return 1; }}' for name in ['systemctl', 'wg', 'dig', 'ip', 'ipset', 'iptables', 'ip6tables', 'curl'])
         if main:
-            for name in ['require_root', 'select_stack_mode', 'detect_arch', 'apt_install_base', 'install_smartdns', 'check_ipv6_support', 'select_services', 'switch_system_dns', 'install_wgcf', 'generate_warp_profile', 'remove_previous_setup', 'install_warp_profile', 'configure_sysctl', 'write_smartdns_conf', 'write_wireguard_hooks', 'enable_services']:
+            for name in ['require_root', 'select_stack_mode', 'detect_arch', 'apt_install_base', 'install_smartdns', 'check_ipv6_support', 'select_services', 'select_smartdns_mode', 'switch_system_dns', 'install_wgcf', 'generate_warp_profile', 'remove_previous_setup', 'install_warp_profile', 'configure_sysctl', 'write_smartdns_conf', 'write_wireguard_hooks', 'enable_services']:
                 code += f'\n{name}() {{ :; }}'
             code += '\nmain\n'
         else:
@@ -295,6 +298,79 @@ false
                 self.assertIn("start systemd-resolved", calls)
                 self.assertIn("disable --now smartdns", calls)
 
+    SMARTDNS_PATHS = '''
+SMARTDNS_CONF="$PWD/smartdns.conf" SMARTDNS_RULES="$PWD/rules.conf"
+mkdir() { :; }
+touch() { :; }
+chmod() { :; }
+systemctl() { return 1; }
+dpkg-query() { echo " $SMARTDNS_CONF $(printf 'package default\\n' | md5sum | cut -d' ' -f1)"; }
+'''
+
+    def test_smartdns_config_detection(self):
+        cases = [
+            (None, "write"), ("", "write"), ("package default\n", "write"),
+            ("server 1.1.1.1\nipset /ip.sb/#4:warp\n", "write"),
+            ("server 1.1.1.1\n# STACK_MODE=none: no ipset routing rules are written.\n", "write"),
+            ("server 9.9.9.9\n", "append"), ("ipset /ip.sb/mine\n", "append"),
+            ("server 9.9.9.9\nconf-file RULES\n", "update"),
+            ("server 9.9.9.9\n#conf-file RULES\n", "append"),
+        ]
+        for config, plan in cases:
+            with self.subTest(config=config), tempfile.TemporaryDirectory() as directory:
+                if config is not None:
+                    (Path(directory) / "smartdns.conf").write_text(config.replace("RULES", f"{directory}/rules.conf"))
+                output = self.run_ok(self.SMARTDNS_PATHS + 'SMARTDNS_MODE=append\nselect_smartdns_mode >&2\necho "$SMARTDNS_PLAN"', directory)
+                self.assertEqual(output.strip(), plan)
+
+    def test_plain_mode_keeps_existing_smartdns(self):
+        with tempfile.TemporaryDirectory() as directory:
+            (Path(directory) / "smartdns.conf").write_text("server 9.9.9.9\n")
+            output = self.run_ok(self.SMARTDNS_PATHS + 'STACK_MODE=none SMARTDNS_MODE=append\nselect_smartdns_mode >&2\necho "$SMARTDNS_PLAN"', directory)
+            self.assertEqual(output.strip(), "manual")
+
+    def test_existing_smartdns_append_and_manual(self):
+        for bind, adds_bind in (("bind [::]:53", False), ("bind 127.0.0.1:53", False), ("bind :53", False),
+                                ("bind 127.0.0.1:5353", True), ("bind 192.0.2.1:53", True)):
+            with self.subTest(bind=bind), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory)
+                original = f"{bind}\nserver 9.9.9.9"  # no final newline
+                (path / "smartdns.conf").write_text(original)
+                code = self.SMARTDNS_PATHS + "SMARTDNS_MODE=append\nselect_smartdns_mode\nwrite_smartdns_conf\n"
+                self.run_ok(code, directory)
+                config = (path / "smartdns.conf").read_text()
+                self.assertTrue(config.startswith(original + "\n"))
+                self.assertIn(f"\nconf-file {directory}/rules.conf\n", config)
+                self.assertEqual("\nbind 127.0.0.1:53\n# WARP" in config or "\nbind 127.0.0.1:53\nconf-file" in config, adds_bind)
+                self.assertEqual([item.read_text() for item in path.glob("*.backup.*")], [original])
+                # A second run only refreshes the rules and never appends twice.
+                self.run_ok(code + "SELECTED_SERVICES=(claude)\nwrite_smartdns_conf", directory)
+                self.assertEqual((path / "smartdns.conf").read_text(), config)
+                self.assertIn("/claude.ai/", (path / "rules.conf").read_text())
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory)
+            (path / "smartdns.conf").write_text("server 9.9.9.9\n")
+            self.run_ok(self.SMARTDNS_PATHS + "SMARTDNS_MODE=manual\nselect_smartdns_mode\nwrite_smartdns_conf", directory)
+            self.assertEqual((path / "smartdns.conf").read_text(), "server 9.9.9.9\n")
+            self.assertIn("/netflix.com/", (path / "rules.conf").read_text())
+
+    def test_manual_mode_never_touches_dns(self):
+        steps = ['require_root', 'select_stack_mode', 'check_ipv6_support', 'select_services', 'detect_arch',
+                 'apt_install_base', 'install_smartdns', 'install_wgcf', 'generate_warp_profile', 'remove_previous_setup',
+                 'install_warp_profile', 'configure_sysctl', 'write_smartdns_conf', 'write_wireguard_hooks']
+        code = FAKES + '\n'.join(f'{name}() {{ :; }}' for name in steps) + '''
+select_smartdns_mode() { SMARTDNS_PLAN=manual; }
+switch_system_dns() { echo "CHANGED dns"; }
+dig() { echo "CHANGED dig"; return 1; }
+systemctl() { [[ "$*" != *smartdns* ]] || echo "CHANGED $*"; }
+main
+'''
+        output = self.run_ok(code)
+        self.assertNotIn("CHANGED", output)
+        self.assertIn("Done.", output)
+        self.assertIn("conf-file /etc/smartdns/warp-unlock.conf", output)
+
     def test_failure_restores_existing_smartdns(self):
         for existing in (True, False):
             with self.subTest(existing=existing), tempfile.TemporaryDirectory() as directory:
@@ -303,7 +379,7 @@ false
                 (path / "smartdns.conf").write_text("original\n")
                 result = bash(self.DNS_PATHS + f'''
 EXISTING={int(existing)}
-SMARTDNS_CONF="$PWD/smartdns.conf"
+SMARTDNS_CONF="$PWD/smartdns.conf" SMARTDNS_RULES="$PWD/rules.conf"
 mkdir() {{ [ "$2" = /etc/smartdns ] || command mkdir "$@"; }}
 touch() {{ :; }}
 chmod() {{ :; }}
@@ -352,7 +428,7 @@ switch_system_dns; [ "$DNS_ROLLBACK" = 0 ]
                  'write_wireguard_hooks', 'switch_system_dns', 'enable_services', 'restore_system_dns']
         code = '\n'.join(f'{name}() {{ echo "CHANGED {name}"; }}' for name in steps)
         code += '\n' + '\n'.join(f'{name}() {{ :; }}' for name in
-                                 ['require_root', 'check_ipv6_support', 'select_services', 'detect_arch', 'apt_install_base', 'install_smartdns'])
+                                 ['require_root', 'check_ipv6_support', 'select_services', 'select_smartdns_mode', 'detect_arch', 'apt_install_base', 'install_smartdns'])
         result = bash(code + '\ninstall_wgcf() { exit 1; }\nmain', "/")
         self.assertNotEqual(result.returncode, 0)
         self.assertNotIn("CHANGED", result.stdout)

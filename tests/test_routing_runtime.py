@@ -32,7 +32,7 @@ while True:
 
 SCENARIO = r'''
 cd "$WORK"
-HOOK_DIR="$WORK" SMARTDNS_CONF="$WORK/smartdns.conf" STACK_MODE=ipv4 WG_IF=wgtest
+HOOK_DIR="$WORK" SMARTDNS_CONF="$WORK/smartdns.conf" SMARTDNS_RULES="$WORK/rules.conf" STACK_MODE=ipv4 WG_IF=wgtest
 ip link set lo up
 python3 -I upstream.py & upstream=$!
 dns=""
@@ -82,6 +82,16 @@ step unselected-service
 ipset flush warp
 [ "$(lookup www.disneyplus.com A)" = 192.0.2.7 ]
 ! routed || exit 1
+[ "$(lookup claude.ai A)" = 192.0.2.7 ]
+routed
+
+step append-to-existing-config
+printf 'bind 127.0.0.1:53\nserver 1.1.1.1\naddress /mine.example/198.51.100.9\nresponse-mode fastest-response\n' > smartdns.conf
+SMARTDNS_PLAN=append
+write_smartdns_conf >/dev/null
+ipset flush warp
+start_dns
+[ "$(lookup mine.example A)" = 198.51.100.9 ]
 [ "$(lookup claude.ai A)" = 192.0.2.7 ]
 routed
 

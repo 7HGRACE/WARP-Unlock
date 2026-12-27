@@ -74,7 +74,20 @@ curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | S
 curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | bash -s -- services
 ```
 
-该命令会备份并重写 SmartDNS 配置。用旧版脚本安装的机器需先完整运行一次新版脚本。
+该命令只重写分流规则文件 `/etc/smartdns/warp-unlock.conf`，不改动 SmartDNS 主配置。用旧版脚本安装的机器需先完整运行一次新版脚本。
+
+### 已有 SmartDNS 配置
+
+如果检测到你自己的 `/etc/smartdns/smartdns.conf`，脚本会先询问：
+
+| 选项 | SMARTDNS_MODE | 行为 |
+| --- | --- | --- |
+| 1 | `append` | 备份后在末尾追加一行 `conf-file`，加载分流规则，其余配置保留；若 SmartDNS 未监听 `127.0.0.1:53`，再追加一行 `bind`。系统 DNS 改为使用 SmartDNS |
+| 2 | `manual` | 不改动 SmartDNS 主配置和系统 DNS，也不检查 DNS；安装隧道、写好规则文件，并显示需要手动添加的内容 |
+
+没有终端时必须指定 `SMARTDNS_MODE`，否则报错退出，不做任何改动。软件包自带的默认配置和旧版脚本生成的配置不会询问，备份后直接替换。已经加载分流规则的配置在重新安装时保持不变，只更新规则文件。`none` 模式下，已有的 SmartDNS 配置和系统 DNS 保持不变。
+
+规则文件会把 `response-mode` 设为 `first-ping`，把 `cache-persist` 设为 `no`，双栈模式还会关闭 `dualstack-ip-selection`。这些设置对整个 SmartDNS 生效，会覆盖主配置中的同名设置，否则分流可能失效。
 
 可选环境变量：
 
@@ -82,6 +95,7 @@ curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | b
 | --- | --- | --- |
 | `STACK_MODE` | 交互选择 | `dual` / `ipv4` / `ipv6` / `none` |
 | `SERVICES` | 交互选择；无终端时为 `google,netflix` | 分流服务，逗号分隔，或 `all` |
+| `SMARTDNS_MODE` | 交互选择 | 已有 SmartDNS 配置时：`append` 或 `manual` |
 | `WG_IF` | `wg` | WireGuard 接口名 |
 | `WGCF_VERSION` | `latest` | wgcf 版本，可固定版本号 |
 | `WARP_ENDPOINT` | wgcf 生成值 | 覆盖隧道端点，例如 `162.159.193.1:2408` |
@@ -95,7 +109,7 @@ curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | b
 3. 策略路由将带标记的流量送入专用路由表，经 WireGuard 发往 WARP。
 4. hook 配置 NAT 和 TCP MSS 调整；系统服务负责开机启动。
 
-分流域名由所选服务决定，另外始终包含自检用的 `ipinfo.io`、`ip.sb` 和 `cloudflare.com`。准确列表见 `run.sh` 中的 `service_domains`。可编辑 `/etc/smartdns/smartdns.conf` 后执行 `systemctl restart smartdns`；重新运行安装脚本会重写该配置（旧配置会备份）。
+分流域名由所选服务决定，另外始终包含自检用的 `ipinfo.io`、`ip.sb` 和 `cloudflare.com`。准确列表见 `run.sh` 中的 `service_domains`。分流规则写在 `/etc/smartdns/warp-unlock.conf`，每次运行都会重写。自己的设置请写在 `/etc/smartdns/smartdns.conf`，然后执行 `systemctl restart smartdns`；重新运行安装脚本会保留。
 
 默认上游为普通 DNS `1.1.1.1` 和 `8.8.8.8`，使用 Debian SmartDNS 46.1 支持的 `server` 指令，并关闭双栈地址优选以分别处理 A/AAAA。测速也已关闭，`response-mode` 为 `first-ping`：`fastest-response` 会先返回结果再写入 ipset，使首次连接绕过 WARP。配置不依赖 QUIC/H3 或仅用于 bootstrap 的上游。需要加密 DNS 时可按实际 SmartDNS 版本配置受支持的上游，并重新验证解析。
 
@@ -109,7 +123,7 @@ curl -fsSL https://raw.githubusercontent.com/7HGRACE/WARP-Unlock/main/run.sh | b
 - 先下载 wgcf 并生成配置，成功后才修改系统；下载或注册失败不会改动现有 DNS 和隧道。
 - 停用已有 dnsmasq 和 systemd-resolved，重写 `/etc/resolv.conf`，配置本机 DNS 及公共备用 DNS。备用 DNS 不负责填充分流集合。原有 DNS 状态保存在 `/var/lib/warp-unlock/`。
 - 阻止 NetworkManager、dhclient、dhcpcd 重写 `/etc/resolv.conf`（仅在检测到时写入相应配置）。
-- 备份已有 SmartDNS 主配置并重写；写入 `/etc/wireguard/<接口>.conf`，复用已有 wgcf 账号。
+- 写入 SmartDNS 分流规则；已有主配置按上文处理；写入 `/etc/wireguard/<接口>.conf`，复用已有 wgcf 账号。
 - 分流模式写入 `/etc/wireguard/up`、`/etc/wireguard/down` 以及 `/etc/sysctl.d/99-warp-unlock.conf`，开启对应地址族转发。通过路由通告获得 IPv6 默认路由的网卡会设置 `accept_ra=2`，否则开启转发会删除该路由。
 - 启用并重启 SmartDNS 和 `wg-quick@<接口>`。
 
